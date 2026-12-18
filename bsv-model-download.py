@@ -11,9 +11,9 @@ structure from the source repository. Run the same command again to resume an
 interrupted download.
 Python 3.8 or later, standard library only.
 """
-import argparse, bisect, hashlib, http.client, json, os, re, shutil, ssl, sys, threading, time, urllib.error, urllib.request
+import argparse, bisect, errno, hashlib, http.client, json, os, re, shutil, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 SERVERS = [
     'https://ordinals.gorillapool.io/content/{outpoint}',
@@ -37,9 +37,12 @@ MODELS = {
     'mistralai/Ministral-3-3B-Instruct-2512-GGUF': ('e18862ca94a080377d22d9c680d44bd9d321c0788d976de348d3231aa62be363_0', '2d1381d40f879e67e53197e2da14c86a22902c7cd9e7efc791197193e69b0a93'),
     'ibm-granite/granite-4.2-3b-GGUF': ('d13f5d6844ac8d69360be19d83cced496f24b63f125a81657960ae1e62bcd863_0', 'c4d51d2e1876095ddd6a6d5f9649ad968dd09ab92d1e8d2159720d01d73686a8'),
     'Nanbeige/Nanbeige4.3-3B-GGUF': ('99880a0a31bf485ca7b322f850c47372a655415d19dfe3543b3e50fcd7559c5c_0', '46d86d1a86a522fb1a59f997e0523ec11f46f5db2f38a1879604f43dd659e793'),
+    'AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF': ('52f6819430019c62e092486b025dab3c82407541431f0d3296b7b1e387eacd2d_0', '3b340996ef15fca286ee40d247ef191d5809e6d400e668d99209049970110b33'),
 }
 STALL, IN_A_ROW, SECOND_COPY_AFTER, NO_DATA, NO_PIECE, ONE_REQUEST = 60, 5, 60, 300, 1800, 300
 MANIFEST_MAX = 16 << 20
+FAT_MAX = (1 << 32) - 1
+FAT_NAMES = ('fat', 'fat12', 'fat16', 'fat32', 'vfat', 'msdos', 'msdosfs', 'umsdos')
 UA = {'User-Agent': f'bsv-model-download/{__version__}'}
 OUTPOINT = re.compile(r'[0-9a-f]{64}_\d+')
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -348,6 +351,32 @@ def files_text(n):
     return f'{n} file' if n == 1 else f'{n} files'
 
 
+def file_system(path):
+    try:
+        path = os.path.realpath(path)
+        if os.name == 'nt':
+            import ctypes
+            k = ctypes.WinDLL('kernel32')
+            vol, name = ctypes.create_unicode_buffer(1024), ctypes.create_unicode_buffer(64)
+            if k.GetVolumePathNameW(path, vol, 1024) and k.GetVolumeInformationW(vol.value, None, 0, None, None, None, name, 64):
+                return name.value
+            return ''
+        try:
+            with open('/proc/self/mounts', encoding='utf-8', errors='replace') as fh:
+                rows = [(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), p[1]), p[2]) for p in (line.split() for line in fh) if len(p) >= 3]
+        except OSError:
+            out = subprocess.run(['/sbin/mount'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10).stdout
+            rows = [m.groups() for m in re.finditer(r'(?m)^.+? on (.+) \(([^,()]+)', out)]
+        best, kind = '', ''
+        for mnt, fs in rows:
+            a, b = (path.lower(), mnt.lower()) if sys.platform == 'darwin' else (path, mnt)
+            if (a == b or a.startswith(b.rstrip('/') + '/')) and len(mnt) >= len(best):
+                best, kind = mnt, fs
+        return kind
+    except Exception:
+        return ''
+
+
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as fh:
@@ -361,6 +390,10 @@ def clear_line():
         sys.stdout.write('\r' + ' ' * len(LINE[0]) + '\r')
         sys.stdout.flush()
         LINE[0] = ''
+
+
+class TooLarge(RuntimeError):
+    pass
 
 
 class Job:
@@ -415,9 +448,9 @@ class Downloader:
                 return p
         return None
 
-    def fail(self, msg):
+    def fail(self, msg, kind=RuntimeError):
         if self.error is None:
-            self.error = RuntimeError(msg)
+            self.error = kind(msg)
 
     def settle(self, p):
         missing, bad, failed = self.missing.get(p, set()), self.bad.get(p, set()), self.failed.get(p, set())
@@ -495,7 +528,10 @@ class Downloader:
                     p.job.fh.write(b)
             except Exception as e:
                 with self.cv:
-                    self.fail(f'could not write {p.job.f["path"]} ({e})')
+                    if isinstance(e, OSError) and e.errno == errno.EFBIG:
+                        self.fail(f'could not write {p.job.f["path"]}: the file is too large for the file system of this drive. FAT32 drives cannot hold files larger than 4 GB. Choose a folder on another drive with --local-dir', TooLarge)
+                    else:
+                        self.fail(f'could not write {p.job.f["path"]} ({e})')
                     self.cv.notify_all()
                 return
             with self.cv:
@@ -605,9 +641,14 @@ def download(m, root, names, servers, verify):
 
     total = sum(f['size_bytes'] for f in files)
     print(f'{m["repo_id"]} (revision {m["revision"][:7]}, {m["license"]}): {files_text(len(files))}, {size_text(total)} -> {root}', flush=True)
-    os.makedirs(root, exist_ok=True)
     jobs = [Job(f, root) for f in files]
-    need = sum(j.f['size_bytes'] - (os.path.getsize(j.tmp) if os.path.isfile(j.tmp) else 0) for j in jobs if not os.path.isfile(j.dest))
+    todo_jobs = [j for j in jobs if not (os.path.isfile(j.dest) and os.path.getsize(j.dest) == j.f['size_bytes'])]
+    big = [j.f for j in todo_jobs if j.f['size_bytes'] > FAT_MAX]
+    kind = file_system(root) if big else ''
+    if kind.lower() in FAT_NAMES:
+        raise RuntimeError(f'{big[0]["path"]} ({size_text(big[0]["size_bytes"])}) is too large for {root}: its file system ({kind}) cannot hold files larger than 4 GB. Choose a folder on another drive with --local-dir')
+    os.makedirs(root, exist_ok=True)
+    need = sum(j.f['size_bytes'] - (os.path.getsize(j.tmp) if os.path.isfile(j.tmp) else 0) for j in todo_jobs)
     free = shutil.disk_usage(root).free
     if need > free:
         raise RuntimeError(f'not enough disk space: {size_text(need)} needed, {size_text(free)} free')
@@ -657,7 +698,7 @@ def download(m, root, names, servers, verify):
                 rate = got / max(time.monotonic() - t0, 0.001)
                 say(f'Downloading: {got * 100 // todo}% of {size_text(todo)}, {size_text(rate)}/s', progress=True)
     except RuntimeError as e:
-        if any(os.path.isfile(j.tmp) for j in jobs):
+        if not isinstance(e, TooLarge) and any(os.path.isfile(j.tmp) for j in jobs):
             raise RuntimeError(f'{e}. Run the same command again to resume')
         raise
     finally:
@@ -667,7 +708,10 @@ def download(m, root, names, servers, verify):
         for j in jobs:
             if j.fh is not None and not j.closed:
                 with j.lock:
-                    j.fh.close()
+                    try:
+                        j.fh.close()
+                    except OSError:
+                        pass
                     j.closed = True
     if failed:
         raise RuntimeError(f'{files_text(len(failed))} did not match the SHA-256. Run the same command again to repair')

@@ -38,7 +38,7 @@ for ($i = 0; $i -lt $cl.Count - 1; $i++) {
 if ([AppDomain]::CurrentDomain.GetData('bsv-model-download-ran')) { $script:Top = $false }
 [AppDomain]::CurrentDomain.SetData('bsv-model-download-ran', $true)
 
-$AppVersion = '1.0.0'
+$AppVersion = '1.1.0'
 $Usage = @"
 bsv-model-download $AppVersion
 Download an open-weight AI model stored on the BSV blockchain.
@@ -92,6 +92,7 @@ $Models = [ordered]@{
     'mistralai/Ministral-3-3B-Instruct-2512-GGUF' = @('e18862ca94a080377d22d9c680d44bd9d321c0788d976de348d3231aa62be363_0', '2d1381d40f879e67e53197e2da14c86a22902c7cd9e7efc791197193e69b0a93')
     'ibm-granite/granite-4.2-3b-GGUF' = @('d13f5d6844ac8d69360be19d83cced496f24b63f125a81657960ae1e62bcd863_0', 'c4d51d2e1876095ddd6a6d5f9649ad968dd09ab92d1e8d2159720d01d73686a8')
     'Nanbeige/Nanbeige4.3-3B-GGUF' = @('99880a0a31bf485ca7b322f850c47372a655415d19dfe3543b3e50fcd7559c5c_0', '46d86d1a86a522fb1a59f997e0523ec11f46f5db2f38a1879604f43dd659e793')
+    'AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF' = @('52f6819430019c62e092486b025dab3c82407541431f0d3296b7b1e387eacd2d_0', '3b340996ef15fca286ee40d247ef191d5809e6d400e668d99209049970110b33')
 }
 $InARow = 5
 $SecondCopyAfter = 60
@@ -710,19 +711,29 @@ function Invoke-Download($M, [string]$Root, $Names, $List) {
     foreach ($f in $files) { $total += [long]$f.size_bytes }
     Write-Line "$($M.repo_id) (revision $($M.revision.Substring(0, [Math]::Min(7, $M.revision.Length))), $($M.license)): $(Get-FilesText $files.Count), $(Get-SizeText $total) -> $Root"
     $rootFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
-    if (-not (Test-Path -LiteralPath $rootFull)) { New-Item -ItemType Directory -Path $rootFull -Force | Out-Null }
     $jobs = @()
     $need = [long]0
     foreach ($f in $files) {
         $dest = $rootFull
         foreach ($part in (Test-SafePath $f.path)) { $dest = Join-Path $dest $part }
-        $job = [pscustomobject]@{ File = $f; Path = $f.path; Dest = $dest; Tmp = "$dest.incomplete"; Stream = $null; Left = 0 }
+        $job = [pscustomobject]@{ File = $f; Path = $f.path; Dest = $dest; Tmp = "$dest.incomplete"; Stream = $null; Left = 0; Todo = $false }
         $jobs += $job
-        if (-not (Test-Path -LiteralPath $dest)) {
+        if (-not ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-Item -LiteralPath $dest).Length -eq [long]$f.size_bytes)) {
+            $job.Todo = $true
             $need += [long]$f.size_bytes
             if (Test-Path -LiteralPath $job.Tmp) { $need -= (Get-Item -LiteralPath $job.Tmp).Length }
         }
     }
+    $fsName = ''
+    try { $fsName = [string](New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($rootFull))).DriveFormat } catch { }
+    if ($fsName -match '^FAT') {
+        foreach ($j in $jobs) {
+            if ([long]$j.File.size_bytes -gt 4294967295 -and $j.Todo) {
+                throw "$($j.Path) ($(Get-SizeText $j.File.size_bytes)) is too large for $($rootFull): its file system ($fsName) cannot hold files larger than 4 GB. Choose a folder on another drive with -LocalDir"
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $rootFull)) { New-Item -ItemType Directory -Path $rootFull -Force | Out-Null }
     $free = $null
     try { $free = (New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($rootFull))).AvailableFreeSpace } catch { }
     if ($null -ne $free -and $need -gt $free) { throw "not enough disk space: $(Get-SizeText $need) needed, $(Get-SizeText $free) free" }
