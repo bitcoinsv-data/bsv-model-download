@@ -38,7 +38,7 @@ for ($i = 0; $i -lt $cl.Count - 1; $i++) {
 if ([AppDomain]::CurrentDomain.GetData('bsv-model-download-ran')) { $script:Top = $false }
 [AppDomain]::CurrentDomain.SetData('bsv-model-download-ran', $true)
 
-$AppVersion = '1.1.0'
+$AppVersion = '1.1.1'
 $Usage = @"
 bsv-model-download $AppVersion
 Download an open-weight AI model stored on the BSV blockchain.
@@ -648,32 +648,39 @@ function Initialize-Job($Job) {
         return , @()
     }
     $have = New-Object 'System.Collections.Generic.HashSet[int]'
-    if (Test-Path -LiteralPath $Job.Tmp -PathType Leaf) {
-        Write-Line "$($Job.Path): checking the part already downloaded"
-        $fs = [IO.File]::Open($Job.Tmp, 'Open', 'Read', 'ReadWrite')
-        try {
-            $off = [long]0
-            $i = 0
-            foreach ($c in @($f.chunks)) {
-                $size = [int]$c.size_bytes
-                if ($fs.Length -ge $off + $size) {
-                    $buf = New-Object byte[] $size
-                    $fs.Seek($off, [IO.SeekOrigin]::Begin) | Out-Null
-                    $read = 0
-                    while ($read -lt $size) {
-                        $r = $fs.Read($buf, $read, $size - $read)
-                        if ($r -le 0) { break }
-                        $read += $r
-                    }
-                    if ($read -eq $size -and (Get-Sha256Hex $buf) -eq $c.sha256) { $have.Add($i) | Out-Null }
-                }
-                $off += $size
-                $i += 1
-            }
-        }
-        finally { $fs.Close() }
+    $old = Test-Path -LiteralPath $Job.Tmp -PathType Leaf
+    $inUse = "$($Job.Path).incomplete is being used by another process, such as another download of the same file. Wait for that process to finish, then run the same command again"
+    try { $fs = [IO.File]::Open($Job.Tmp, 'OpenOrCreate', 'ReadWrite', 'Read') }
+    catch [IO.IOException] {
+        if ($_.Exception.HResult -eq -2147024864 -or $_.Exception.HResult -eq -2147024863) { $script:InUse = $true; throw $inUse }
+        throw
     }
-    $Job.Stream = [IO.File]::Open($Job.Tmp, 'OpenOrCreate', 'ReadWrite', 'Read')
+    try { $fs.Lock(4611686018427387904, 1) }
+    catch [IO.IOException] {
+        if ($_.Exception.HResult -eq -2147024864 -or $_.Exception.HResult -eq -2147024863) { $fs.Close(); $script:InUse = $true; throw $inUse }
+    }
+    $Job.Stream = $fs
+    if ($old) {
+        Write-Line "$($Job.Path): checking the part already downloaded"
+        $off = [long]0
+        $i = 0
+        foreach ($c in @($f.chunks)) {
+            $size = [int]$c.size_bytes
+            if ($fs.Length -ge $off + $size) {
+                $buf = New-Object byte[] $size
+                $fs.Seek($off, [IO.SeekOrigin]::Begin) | Out-Null
+                $read = 0
+                while ($read -lt $size) {
+                    $r = $fs.Read($buf, $read, $size - $read)
+                    if ($r -le 0) { break }
+                    $read += $r
+                }
+                if ($read -eq $size -and (Get-Sha256Hex $buf) -eq $c.sha256) { $have.Add($i) | Out-Null }
+            }
+            $off += $size
+            $i += 1
+        }
+    }
     $list = New-Object 'System.Collections.Generic.List[object]'
     $off = [long]0
     $i = 0
@@ -696,9 +703,13 @@ function Initialize-Job($Job) {
 
 function Complete-Job($Job) {
     $Job.Stream.SetLength([long]$Job.File.size_bytes)
+    $Job.Stream.Flush()
+    $Job.Stream.Seek(0, [IO.SeekOrigin]::Begin) | Out-Null
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = Get-Hex ($sha.ComputeHash($Job.Stream)) } finally { $sha.Dispose() }
     $Job.Stream.Close()
     $Job.Stream = $null
-    if ((Get-FileSha256 $Job.Tmp) -ne $Job.File.sha256) { return $false }
+    if ($hash -ne $Job.File.sha256) { return $false }
     if (Test-Path -LiteralPath $Job.Dest -PathType Container) { throw "$($Job.Path) is a folder" }
     if (Test-Path -LiteralPath $Job.Dest -PathType Leaf) { Remove-Item -LiteralPath $Job.Dest -Force }
     [IO.File]::Move($Job.Tmp, $Job.Dest)
@@ -742,6 +753,7 @@ function Invoke-Download($M, [string]$Root, $Names, $List) {
     $script:Flight = New-Object 'System.Collections.Generic.List[object]'
     $script:Touched = New-Object 'System.Collections.Generic.List[object]'
     $script:Fatal = $null
+    $script:InUse = $false
     $script:Why = ''
     $script:Got = [long]0
     $script:Bytes = [long]0
@@ -833,7 +845,7 @@ function Invoke-Download($M, [string]$Root, $Names, $List) {
         foreach ($job in $jobs) {
             if ($null -ne $job.Stream) { $job.Stream.Close(); $job.Stream = $null }
         }
-        if (@($jobs | Where-Object { Test-Path -LiteralPath $_.Tmp }).Count -gt 0) { $msg = "$msg. Run the same command again to resume" }
+        if (-not $script:InUse -and @($jobs | Where-Object { Test-Path -LiteralPath $_.Tmp }).Count -gt 0) { $msg = "$msg. Run the same command again to resume" }
         throw $msg
     }
     finally {

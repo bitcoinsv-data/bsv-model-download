@@ -13,7 +13,7 @@ Python 3.8 or later, standard library only.
 """
 import argparse, bisect, errno, hashlib, http.client, json, os, re, shutil, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 
-__version__ = '1.1.0'
+__version__ = '1.1.1'
 
 SERVERS = [
     'https://ordinals.gorillapool.io/content/{outpoint}',
@@ -396,6 +396,41 @@ class TooLarge(RuntimeError):
     pass
 
 
+class InUse(RuntimeError):
+    pass
+
+
+def sharing_violation(path):
+    import ctypes, ctypes.wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.restype = ctypes.wintypes.HANDLE
+    k32.CreateFileW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    h = k32.CreateFileW(os.path.abspath(path), 0xC0000000, 7, None, 3, 0x80, None)
+    if h == ctypes.wintypes.HANDLE(-1).value:
+        return ctypes.get_last_error() in (32, 33)
+    k32.CloseHandle(h)
+    return False
+
+
+def lock_part(fh):
+    if os.name == 'nt':
+        import ctypes, ctypes.wintypes, msvcrt
+
+        class OVERLAPPED(ctypes.Structure):
+            _fields_ = [('Internal', ctypes.c_void_p), ('InternalHigh', ctypes.c_void_p), ('Offset', ctypes.wintypes.DWORD), ('OffsetHigh', ctypes.wintypes.DWORD), ('hEvent', ctypes.wintypes.HANDLE)]
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.LockFileEx.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.POINTER(OVERLAPPED)]
+        ov = OVERLAPPED(OffsetHigh=0x40000000)
+        return bool(k32.LockFileEx(msvcrt.get_osfhandle(fh.fileno()), 3, 0, 1, 0, ctypes.byref(ov))) or ctypes.get_last_error() not in (32, 33)
+    import fcntl
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        return e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+    return True
+
+
 class Job:
     def __init__(self, f, root):
         self.f = f
@@ -583,17 +618,27 @@ def prepare(job, say):
         say(f'{f["path"]}: already downloaded, OK')
         return []
     have = set()
-    if os.path.isfile(job.tmp):
+    old = os.path.isfile(job.tmp)
+    in_use = InUse(f'{f["path"]}.incomplete is being used by another process, such as another download of the same file. Wait for that process to finish, then run the same command again')
+    try:
+        fh = os.fdopen(os.open(job.tmp, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0)), 'r+b')
+    except PermissionError:
+        if os.name == 'nt' and sharing_violation(job.tmp):
+            raise in_use
+        raise
+    if not lock_part(fh):
+        fh.close()
+        raise in_use
+    job.fh = fh
+    if old:
         say(f'{f["path"]}: checking the part already downloaded')
-        with open(job.tmp, 'rb') as fh:
-            off = 0
-            for i, c in enumerate(f['chunks']):
-                fh.seek(off)
-                b = fh.read(c['size_bytes'])
-                if len(b) == c['size_bytes'] and hashlib.sha256(b).hexdigest() == c['sha256']:
-                    have.add(i)
-                off += c['size_bytes']
-    job.fh = open(job.tmp, 'r+b' if os.path.isfile(job.tmp) else 'w+b')
+        off = 0
+        for i, c in enumerate(f['chunks']):
+            fh.seek(off)
+            b = fh.read(c['size_bytes'])
+            if len(b) == c['size_bytes'] and hashlib.sha256(b).hexdigest() == c['sha256']:
+                have.add(i)
+            off += c['size_bytes']
     pieces, off = [], 0
     for i, c in enumerate(f['chunks']):
         if i not in have:
@@ -608,10 +653,16 @@ def prepare(job, say):
 def finish(job):
     with job.lock:
         job.fh.truncate(job.f['size_bytes'])
-        job.fh.close()
-        job.closed = True
+        job.fh.flush()
     if file_sha256(job.tmp) != job.f['sha256']:
+        with job.lock:
+            job.fh.close()
+            job.closed = True
         return False
+    if os.name == 'nt':
+        with job.lock:
+            job.fh.close()
+            job.closed = True
     for attempt in range(10):
         try:
             os.replace(job.tmp, job.dest)
@@ -698,7 +749,7 @@ def download(m, root, names, servers, verify):
                 rate = got / max(time.monotonic() - t0, 0.001)
                 say(f'Downloading: {got * 100 // todo}% of {size_text(todo)}, {size_text(rate)}/s', progress=True)
     except RuntimeError as e:
-        if not isinstance(e, TooLarge) and any(os.path.isfile(j.tmp) for j in jobs):
+        if not isinstance(e, (TooLarge, InUse)) and any(os.path.isfile(j.tmp) for j in jobs):
             raise RuntimeError(f'{e}. Run the same command again to resume')
         raise
     finally:
